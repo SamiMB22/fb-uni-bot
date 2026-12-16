@@ -1,4 +1,4 @@
-"""SQLite-backed storage: post deduplication, history, and bot state."""
+"""SQLite persistence: deduplication, delivery status, and bot metadata."""
 
 from __future__ import annotations
 
@@ -12,109 +12,166 @@ from fetcher import Post
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS posts (
-    post_id    TEXT PRIMARY KEY,
-    feed_url   TEXT NOT NULL,
-    link       TEXT NOT NULL,
-    title      TEXT NOT NULL,
-    excerpt    TEXT NOT NULL DEFAULT '',
-    published  TEXT,
-    matched    INTEGER NOT NULL DEFAULT 0,
-    first_seen TEXT NOT NULL
-);
+PENDING = "pending"  # matched the filters, waiting to be delivered to Telegram
+SENT = "sent"  # delivered
+SKIPPED = "skipped"  # stored for deduplication only (keyword mismatch or first-run baseline)
 
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS posts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_uid      TEXT    NOT NULL UNIQUE,
+    feed          TEXT    NOT NULL,
+    title         TEXT    NOT NULL,
+    link          TEXT    NOT NULL,
+    excerpt       TEXT    NOT NULL DEFAULT '',
+    published_at  TEXT,
+    first_seen_at TEXT    NOT NULL,
+    keyword_match INTEGER NOT NULL DEFAULT 1,
+    status        TEXT    NOT NULL DEFAULT 'pending'
+);
+CREATE INDEX IF NOT EXISTS idx_posts_feed   ON posts(feed);
+CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 """
 
+_SORT_KEY = "COALESCE(published_at, first_seen_at)"
+
+
+def _utc_iso(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _row_to_post(row: sqlite3.Row) -> Post:
+    published: datetime | None = None
+    if row["published_at"]:
+        try:
+            published = datetime.fromisoformat(row["published_at"])
+        except ValueError:
+            logger.warning("Bad timestamp in database for post %s", row["post_uid"])
+    return Post(
+        uid=row["post_uid"],
+        feed=row["feed"],
+        title=row["title"],
+        link=row["link"],
+        excerpt=row["excerpt"],
+        published=published,
+    )
+
 
 class Storage:
-    """Thread-safe SQLite wrapper used for dedup and status queries."""
+    """Thread-safe wrapper around a single SQLite connection."""
 
-    def __init__(self, db_path: str | Path = "bot_state.db") -> None:
-        self._path = str(db_path)
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(
-            self._path, check_same_thread=False, timeout=30
-        )
+    def __init__(self, db_path: Path | str) -> None:
+        self._lock = threading.RLock()
+        path = Path(db_path)
+        if path.parent and not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
-            self._conn.executescript(_SCHEMA)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(SCHEMA)
             self._conn.commit()
-        logger.info("Storage initialised at %s", self._path)
+        logger.info("Database ready at %s", path)
 
-    # -- state ---------------------------------------------------------------
-
-    def set_last_poll(self, when: datetime | None = None) -> None:
-        """Record the last time a poll ran (successfully or not)."""
-        stamp = (when or datetime.now(timezone.utc)).isoformat()
+    def close(self) -> None:
         with self._lock:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_poll', ?)",
-                (stamp,),
-            )
-            self._conn.commit()
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                logger.exception("Error while closing the database")
 
-    def get_last_poll(self) -> str | None:
-        """Return the ISO timestamp of the last poll, or None."""
+    # ------------------------------------------------------------------ posts
+
+    def has_post(self, uid: str) -> bool:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT value FROM meta WHERE key = 'last_poll'"
-            ).fetchone()
-        return str(row["value"]) if row else None
+            row = self._conn.execute("SELECT 1 FROM posts WHERE post_uid = ?", (uid,)).fetchone()
+        return row is not None
 
-    # -- posts ---------------------------------------------------------------
+    def count_for_feed(self, feed: str) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM posts WHERE feed = ?", (feed,)).fetchone()
+        return int(row[0])
 
-    def add_post(self, post: Post, feed_url: str, matched: bool) -> bool:
-        """Insert a post if unseen. Returns True only if newly inserted."""
+    def add_post(self, post: Post, *, keyword_match: bool, status: str) -> bool:
+        """Insert a post. Returns False if it was already stored (duplicate)."""
         with self._lock:
             cursor = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO posts
-                    (post_id, feed_url, link, title, excerpt,
-                     published, matched, first_seen)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (post_uid, feed, title, link, excerpt, published_at,
+                     first_seen_at, keyword_match, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    post.post_id,
-                    feed_url,
-                    post.link,
+                    post.uid,
+                    post.feed,
                     post.title,
+                    post.link,
                     post.excerpt,
-                    post.published.isoformat() if post.published else None,
-                    int(matched),
-                    datetime.now(timezone.utc).isoformat(),
+                    _utc_iso(post.published) if post.published else None,
+                    _utc_iso(datetime.now(timezone.utc)),
+                    1 if keyword_match else 0,
+                    status,
                 ),
             )
             self._conn.commit()
-            inserted: bool = cursor.rowcount > 0
-        if inserted:
-            logger.debug("New post stored: %s", post.post_id)
-        return inserted
+            return cursor.rowcount == 1
 
-    def total_posts(self) -> int:
+    def set_status(self, uid: str, status: str) -> None:
         with self._lock:
-            row = self._conn.execute("SELECT COUNT(*) AS n FROM posts").fetchone()
-        return int(row["n"])
+            self._conn.execute("UPDATE posts SET status = ? WHERE post_uid = ?", (status, uid))
+            self._conn.commit()
 
-    def latest(self, limit: int = 5) -> list[sqlite3.Row]:
-        """Return the most recently tracked posts (all feeds, matched or not)."""
+    def pending(self, limit: int) -> list[Post]:
+        """Posts waiting for delivery, oldest first."""
         with self._lock:
             rows = self._conn.execute(
-                """
-                SELECT post_id, link, title, excerpt, published,
-                       matched, first_seen, feed_url
-                FROM posts
-                ORDER BY first_seen DESC
-                LIMIT ?
-                """,
+                f"SELECT * FROM posts WHERE status = ? ORDER BY {_SORT_KEY} ASC, id ASC LIMIT ?",
+                (PENDING, limit),
+            ).fetchall()
+        return [_row_to_post(r) for r in rows]
+
+    def latest(self, limit: int, *, matched_only: bool = True) -> list[Post]:
+        """Most recent tracked posts, newest first."""
+        where = "WHERE keyword_match = 1" if matched_only else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM posts {where} ORDER BY {_SORT_KEY} DESC, id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        return list(rows)
+        return [_row_to_post(r) for r in rows]
 
-    def close(self) -> None:
+    def stats(self) -> dict[str, int]:
         with self._lock:
-            self._conn.close()
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*)                          AS total,
+                       COALESCE(SUM(status = 'sent'), 0)    AS sent,
+                       COALESCE(SUM(status = 'pending'), 0) AS pending,
+                       COALESCE(SUM(keyword_match), 0)      AS matched
+                FROM posts
+                """
+            ).fetchone()
+        return {key: int(row[key]) for key in row.keys()}
+
+    # ------------------------------------------------------------------ meta
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+            self._conn.commit()
+
+    def get_meta(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else None

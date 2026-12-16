@@ -1,251 +1,546 @@
-"""Telegram bot: commands + background polling loop for announcement feeds."""
+"""Telegram bot: background polling loop + interactive commands.
+
+Run with:  python bot.py
+"""
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import html
 import logging
-from datetime import datetime, timezone
+import sqlite3
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone, tzinfo
+from typing import Awaitable, Callable
+from urllib.parse import urlparse
 
-from telegram import Update
+from telegram import Bot, BotCommand, LinkPreviewOptions, Message, Update
 from telegram.constants import ParseMode
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-from config import Settings, TELEGRAM_MESSAGE_LIMIT, load_settings
-from fetcher import Post, fetch_posts
-from storage import Storage
+from config import Config, ConfigError, load_config
+from fetcher import Post, Source, build_sources, fetch_all, matches_keywords, prepare_keywords
+from storage import PENDING, SENT, SKIPPED, Storage
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
-)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uni_bot")
 
-MAX_ALERTS_PER_POLL: int = 20  # Telegram anti-spam guard for /check
+SERVICES_KEY = "services"
+POLL_JOB_NAME = "poll_feeds"
+TELEGRAM_LIMIT = 4096
+SAFE_LIMIT = 3900  # headroom below Telegram's hard 4,096-character limit
+SEND_DELAY_SECONDS = 0.6  # stay well below Telegram's per-chat rate limits
+LATEST_DEFAULT = 5
+LATEST_MAX = 10
+META_LAST_POLL = "last_poll_at"
+META_LAST_SUMMARY = "last_poll_summary"
 
-
-# --------------------------------------------------------------------------
-# Formatting
-# --------------------------------------------------------------------------
-
-def _fmt_time(iso_ts: str | None) -> str:
-    if not iso_ts:
-        return "unknown"
-    try:
-        dt = datetime.fromisoformat(iso_ts)
-        return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    except ValueError:
-        return iso_ts
+Handler = Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[None]]
 
 
-def format_alert(post: Post) -> str:
-    """Build an HTML alert message guaranteed to fit Telegram's limit."""
-    safe_title = html.escape(post.title or "Untitled")
-    safe_excerpt = html.escape(post.excerpt) if post.excerpt else ""
+# --------------------------------------------------------------------------- shared state
 
-    header = f"📢 <b>{safe_title}</b>\n"
-    footer = f'\n<a href="{html.escape(post.link, quote=True)}">🔗 Open post</a>'
+
+@dataclass
+class Services:
+    config: Config
+    storage: Storage
+    sources: list[Source]
+    keywords: tuple[str, ...]  # normalised
+    poll_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
+class PollSummary:
+    trigger: str
+    feeds_total: int
+    feeds_ok: int = 0
+    new_posts: int = 0
+    baseline: int = 0
+    filtered_out: int = 0
+    notified: int = 0
+    send_failures: int = 0
+    still_pending: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    def one_line(self) -> str:
+        return (
+            f"{self.feeds_ok}/{self.feeds_total} feeds ok, {self.new_posts} new, "
+            f"{self.notified} sent, {self.still_pending} pending"
+        )
+
+    def render(self) -> str:
+        lines = [
+            "✅ Poll finished.",
+            f"Feeds reachable: {self.feeds_ok}/{self.feeds_total}",
+            f"New posts found: {self.new_posts}",
+        ]
+        if self.baseline:
+            lines.append(f"Stored as baseline (not sent on first run): {self.baseline}")
+        if self.filtered_out:
+            lines.append(f"Ignored by keyword filter: {self.filtered_out}")
+        lines.append(f"Alerts sent: {self.notified}")
+        if self.send_failures:
+            lines.append(f"Send failures: {self.send_failures}")
+        if self.still_pending:
+            lines.append(f"Waiting for delivery: {self.still_pending}")
+        for err in self.errors[:5]:
+            lines.append(f"⚠️ {err}")
+        if len(self.errors) > 5:
+            lines.append(f"⚠️ …and {len(self.errors) - 5} more errors (see logs)")
+        return "\n".join(lines)
+
+
+def _services(context: ContextTypes.DEFAULT_TYPE) -> Services:
+    return context.application.bot_data[SERVICES_KEY]  # type: ignore[no-any-return]
+
+
+# --------------------------------------------------------------------------- formatting
+
+
+def _truncate(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "\u2026"
+
+
+def _source_label(feed: str) -> str:
+    if feed.startswith("graph:"):
+        return f"Facebook page {feed.split(':', 1)[1]}"
+    return urlparse(feed).netloc
+
+
+def _format_dt(value: datetime, tz: tzinfo) -> str:
+    return value.astimezone(tz).strftime("%Y-%m-%d %H:%M %Z")
+
+
+def _build_alert(title: str, excerpt: str, source: str, when_label: str, when: str, link: str) -> str:
+    blocks = [f"📢 <b>{html.escape(title)}</b>"]
+    if excerpt:
+        blocks.append(html.escape(excerpt))
+    footer: list[str] = []
+    if source:
+        footer.append(f"📍 {html.escape(source)}")
+    footer.append(f"🕒 {when_label}: {html.escape(when)}")
+    if link:
+        footer.append(f"🔗 {html.escape(link)}")
+    blocks.append("\n".join(footer))
+    return "\n\n".join(blocks)
+
+
+def format_post(post: Post, tz: tzinfo) -> str:
+    """Render an alert as Telegram HTML, guaranteed to stay under the 4,096-character limit."""
     if post.published:
-        footer += f"\n🕒 {post.published:%Y-%m-%d %H:%M UTC}"
+        label, when = "Posted", _format_dt(post.published, tz)
+    else:
+        label, when = "Detected", _format_dt(datetime.now(timezone.utc), tz)
+    source = _source_label(post.feed)
 
-    budget = TELEGRAM_MESSAGE_LIMIT - len(header) - len(footer) - 1
-    excerpt_block = f"\n{safe_excerpt}" if safe_excerpt else ""
-    if len(header) + len(excerpt_block) + len(footer) > TELEGRAM_MESSAGE_LIMIT:
-        excerpt_block = "\n" + safe_excerpt[: max(budget - 1, 0)].rstrip() + "…"
+    # Progressively shrink title/excerpt until the escaped message fits.
+    for title_limit, excerpt_limit in ((300, 600), (300, 300), (200, 100), (100, 0), (50, 0)):
+        message = _build_alert(
+            _truncate(post.title, title_limit),
+            _truncate(post.excerpt, excerpt_limit),
+            source,
+            label,
+            when,
+            post.link,
+        )
+        if len(message) <= SAFE_LIMIT:
+            return message
 
-    message = header + excerpt_block + footer
-    return (
-        message[: TELEGRAM_MESSAGE_LIMIT - 2] + "…"
-        if len(message) > TELEGRAM_MESSAGE_LIMIT
-        else message
-    )
+    # Pathological case (e.g. an enormous URL): fall back to a minimal message.
+    return f"📢 <b>{html.escape(_truncate(post.title, 100))}</b>\n\n🔗 {html.escape(post.link[:3000])}"
 
 
-# --------------------------------------------------------------------------
-# Polling
-# --------------------------------------------------------------------------
+def format_latest(posts: list[Post], tz: tzinfo) -> str:
+    """Compact multi-post listing for /latest, truncated to fit one message."""
+    blocks: list[str] = []
+    total = 0
+    for index, post in enumerate(posts, start=1):
+        when = _format_dt(post.published, tz) if post.published else "date unknown"
+        block = (
+            f"{index}. <b>{html.escape(_truncate(post.title, 150))}</b>\n"
+            f"   🕒 {html.escape(when)}\n"
+            f"   🔗 {html.escape(post.link[:500])}"
+        )
+        if total + len(block) + 2 > SAFE_LIMIT:
+            break
+        blocks.append(block)
+        total += len(block) + 2
+    return "\n\n".join(blocks)
 
-async def poll_once(
-    settings: Settings, storage: Storage, bot
-) -> tuple[int, int, int]:
-    """Poll every feed once. Returns (feeds_ok, new_posts, alerts_sent)."""
-    feeds_ok = new_posts = alerts_sent = 0
 
-    for feed_url in settings.feed_urls:
+# --------------------------------------------------------------------------- sending
+
+
+async def send_alert(bot: Bot, chat_id: int | str, text: str) -> None:
+    """Send one message, honouring Telegram flood-control (RetryAfter) once."""
+    for attempt in range(2):
         try:
-            posts = await asyncio.to_thread(fetch_posts, feed_url)
-        except Exception as exc:  # noqa: BLE001 - keep polling other feeds
-            logger.error("Failed to fetch %s: %s", feed_url, exc)
+            await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML)
+            return
+        except RetryAfter as exc:
+            if attempt == 1:
+                raise
+            delay = exc.retry_after
+            seconds = delay.total_seconds() if isinstance(delay, timedelta) else float(delay)
+            logger.warning("Flood control hit; sleeping %.0fs", seconds + 1)
+            await asyncio.sleep(seconds + 1)
+
+
+# --------------------------------------------------------------------------- polling
+
+
+async def _flush_pending(bot: Bot, services: Services, summary: PollSummary) -> None:
+    cfg, storage = services.config, services.storage
+    consecutive_failures = 0
+    for post in storage.pending(cfg.max_notifications_per_poll):
+        try:
+            await send_alert(bot, cfg.chat_id, format_post(post, cfg.timezone))
+        except TelegramError as exc:
+            consecutive_failures += 1
+            summary.send_failures += 1
+            logger.error("Could not send %r: %s", post.title[:60], exc)
+            if consecutive_failures >= 3:
+                logger.error("Three consecutive send failures; will retry on the next poll.")
+                break
             continue
-        feeds_ok += 1
+        consecutive_failures = 0
+        storage.set_status(post.uid, SENT)
+        summary.notified += 1
+        await asyncio.sleep(SEND_DELAY_SECONDS)
 
-        # Process newest last so alerts arrive in chronological order.
-        epoch = datetime.min.replace(tzinfo=timezone.utc)
-        for post in sorted(
-            posts, key=lambda p: p.published or epoch
-        ):
-            haystack = f"{post.title}\n{post.excerpt}"
-            matched = settings.matches_keywords(haystack)
-            inserted = await asyncio.to_thread(
-                storage.add_post, post, feed_url, matched
-            )
-            if not inserted:
-                continue  # already tracked -> never duplicated
-            new_posts += 1
 
-            if not matched:
+async def _run_poll_locked(bot: Bot, services: Services, trigger: str) -> PollSummary:
+    cfg, storage = services.config, services.storage
+    summary = PollSummary(trigger=trigger, feeds_total=len(services.sources))
+    logger.info("Poll started (%s)", trigger)
+
+    report = await fetch_all(services.sources, timeout=cfg.request_timeout)
+    summary.feeds_ok = report.sources_ok
+    summary.errors.extend(report.errors)
+
+    try:
+        # A feed with no stored posts is new: its current items are a baseline, not news.
+        known_feeds = {feed for feed in {p.feed for p in report.posts} if storage.count_for_feed(feed) > 0}
+        now = datetime.now(timezone.utc)
+        ordered = sorted(report.posts, key=lambda p: p.published or now)
+
+        for post in ordered:
+            if storage.has_post(post.uid):
                 continue
-            if alerts_sent >= MAX_ALERTS_PER_POLL:
-                logger.warning(
-                    "Alert cap reached (%d); remaining posts still stored.",
-                    MAX_ALERTS_PER_POLL,
-                )
-                continue
-            try:
-                await bot.send_message(
-                    chat_id=settings.telegram_chat_id,
-                    text=format_alert(post),
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=False,
-                )
-                alerts_sent += 1
-            except Exception as exc:  # noqa: BLE001 - dedup keeps state safe
-                logger.error("Failed to send alert for %s: %s", post.link, exc)
+            matched = matches_keywords(post.search_text, services.keywords)
+            baseline = post.feed not in known_feeds and not cfg.send_backlog_on_first_run
+            status = PENDING if matched and not baseline else SKIPPED
+            if storage.add_post(post, keyword_match=matched, status=status):
+                summary.new_posts += 1
+                if baseline:
+                    summary.baseline += 1
+                elif not matched:
+                    summary.filtered_out += 1
 
-    await asyncio.to_thread(storage.set_last_poll)
-    return feeds_ok, new_posts, alerts_sent
+        await _flush_pending(bot, services, summary)
+        summary.still_pending = storage.stats()["pending"]
 
+        storage.set_meta(META_LAST_POLL, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        storage.set_meta(META_LAST_SUMMARY, summary.one_line())
+    except sqlite3.Error as exc:
+        logger.exception("Database error during poll")
+        summary.errors.append(f"database error: {exc}")
 
-async def polling_loop(
-    settings: Settings, storage: Storage, app: Application
-) -> None:
-    """Background loop: immediate first poll, then every POLL_INTERVAL_SECONDS."""
-    while True:
-        try:
-            await poll_once(settings, storage, app.bot)
-        except Exception as exc:  # noqa: BLE001 - the loop must never die
-            logger.exception("Unexpected error in polling loop: %s", exc)
-        await asyncio.sleep(settings.poll_interval_seconds)
+    logger.info("Poll finished: %s", summary.one_line())
+    return summary
 
 
-# --------------------------------------------------------------------------
-# Commands
-# --------------------------------------------------------------------------
+async def run_poll(bot: Bot, services: Services, *, trigger: str) -> PollSummary:
+    """Run one full poll. Concurrent callers are serialised by a lock."""
+    async with services.poll_lock:
+        return await _run_poll_locked(bot, services, trigger)
+
+
+async def poll_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Scheduled job; must never raise, or the job queue logs noise and may skip runs."""
+    try:
+        await run_poll(context.bot, _services(context), trigger="scheduled")
+    except Exception:  # noqa: BLE001
+        logger.exception("Unhandled error in scheduled poll")
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def authorized(handler: Handler) -> Handler:
+    """Restrict commands to ADMIN_USER_IDS when that setting is non-empty."""
+
+    @functools.wraps(handler)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        admins = _services(context).config.admin_user_ids
+        user = update.effective_user
+        if admins and (user is None or user.id not in admins):
+            logger.warning("Rejected command from unauthorised user %s", user.id if user else "unknown")
+            if update.effective_message:
+                await update.effective_message.reply_text("⛔ You are not allowed to use this bot.")
+            return
+        await handler(update, context)
+
+    return wrapper
+
 
 HELP_TEXT = (
-    "🎓 <b>University Announcements Bot</b>\n\n"
-    "Monitors configured RSS/Atom feeds (CS department pages, Facebook-page "
-    "bridges, portal feeds) and alerts this chat about new posts.\n\n"
-    "<b>Commands</b>\n"
-    "/start – show this message\n"
-    "/help – show this message\n"
-    "/status – poll interval, feeds, tracked posts, last poll time\n"
-    "/latest – most recently tracked posts\n"
-    "/check – poll all feeds immediately\n"
+    "🎓 University CS announcements bot\n\n"
+    "I watch the configured feeds (e.g. Computer Science department pages) and send "
+    "new announcements to the alert chat.\n\n"
+    "Commands:\n"
+    "/start, /help - show this message\n"
+    "/status - poll interval, feed count, tracked posts, last poll\n"
+    "/latest [n] - show the most recent tracked posts (default 5, max 10)\n"
+    "/check - poll all feeds right now"
 )
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(HELP_TEXT, parse_mode=ParseMode.HTML)
-
-
+@authorized
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(HELP_TEXT, parse_mode=ParseMode.HTML)
+    if update.effective_message:
+        await update.effective_message.reply_text(HELP_TEXT)
 
 
+@authorized
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    settings: Settings = context.application.bot_data["settings"]
-    storage: Storage = context.application.bot_data["storage"]
-    keywords = (
-        ", ".join(settings.keywords) if settings.keywords else "none (sending all posts)"
-    )
-    text = (
-        "⚙️ <b>Bot status</b>\n"
-        f"• Poll interval: <b>{settings.poll_interval_seconds}s</b>\n"
-        f"• Configured feeds: <b>{len(settings.feed_urls)}</b>\n"
-        f"• Keywords: {html.escape(keywords)}\n"
-        f"• Total tracked posts: <b>{storage.total_posts()}</b>\n"
-        f"• Last poll: {_fmt_time(storage.get_last_poll())}\n"
-        f"• Time now: {datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC}"
-    )
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+    message = update.effective_message
+    if message is None:
+        return
+    services = _services(context)
+    cfg = services.config
 
-
-async def cmd_latest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    storage: Storage = context.application.bot_data["storage"]
-    rows = storage.latest(limit=5)
-    if not rows:
-        await update.message.reply_text("No posts tracked yet.")
+    try:
+        stats = services.storage.stats()
+        last_poll_raw = services.storage.get_meta(META_LAST_POLL)
+        last_summary = services.storage.get_meta(META_LAST_SUMMARY)
+    except sqlite3.Error:
+        logger.exception("Database error in /status")
+        await message.reply_text("⚠️ Database error; check the logs.")
         return
 
-    lines = ["🕘 <b>Latest tracked posts</b>\n"]
-    for row in rows:
-        title = html.escape(
-            row["title"][:80] + ("…" if len(row["title"]) > 80 else "")
-        )
-        flag = "🎯" if row["matched"] else "📄"
-        lines.append(
-            f"{flag} <b>{title}</b>\n"
-            f"   🕒 {_fmt_time(row['published'])}\n"
-            f'   <a href="{html.escape(row["link"], quote=True)}">link</a>'
-        )
-    await update.message.reply_text(
-        "\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True
+    last_poll = "never"
+    if last_poll_raw:
+        try:
+            last_poll = _format_dt(datetime.fromisoformat(last_poll_raw), cfg.timezone)
+        except ValueError:
+            last_poll = last_poll_raw
+
+    next_poll = "unknown"
+    if context.job_queue:
+        jobs = context.job_queue.get_jobs_by_name(POLL_JOB_NAME)
+        if jobs and jobs[0].next_t:
+            next_poll = _format_dt(jobs[0].next_t, cfg.timezone)
+
+    keywords = f"{len(cfg.keywords)} configured" if cfg.keywords else "none (all posts are sent)"
+    lines = [
+        "📊 Status",
+        f"Poll interval: {cfg.poll_interval} s ({cfg.poll_interval / 60:.1f} min)",
+        f"Feeds configured: {len(services.sources)}",
+        f"Keyword filter: {keywords}",
+        f"Tracked posts: {stats['total']} (sent: {stats['sent']}, pending: {stats['pending']})",
+        f"Last poll: {last_poll}",
+        f"Next poll: {next_poll}",
+    ]
+    if last_summary:
+        lines.append(f"Last result: {last_summary}")
+    await message.reply_text("\n".join(lines))
+
+
+@authorized
+async def cmd_latest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    services = _services(context)
+
+    limit = LATEST_DEFAULT
+    if context.args:
+        try:
+            limit = max(1, min(LATEST_MAX, int(context.args[0])))
+        except ValueError:
+            await message.reply_text(f"Usage: /latest [n]  (1-{LATEST_MAX})")
+            return
+
+    try:
+        posts = services.storage.latest(limit)
+    except sqlite3.Error:
+        logger.exception("Database error in /latest")
+        await message.reply_text("⚠️ Database error; check the logs.")
+        return
+
+    if not posts:
+        await message.reply_text("No posts tracked yet. Try /check to poll now.")
+        return
+    await message.reply_text(
+        format_latest(posts, services.config.timezone),
+        parse_mode=ParseMode.HTML,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
 
 
+@authorized
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    settings: Settings = context.application.bot_data["settings"]
-    await update.message.reply_text("🔍 Polling all feeds now…")
-    feeds_ok, new_posts, alerts_sent = await poll_once(
-        settings, context.application.bot_data["storage"], context.bot
+    message = update.effective_message
+    if message is None:
+        return
+    services = _services(context)
+
+    if services.poll_lock.locked():
+        await message.reply_text("⏳ A poll is already running; please wait a moment.")
+        return
+
+    progress: Message = await message.reply_text("🔍 Checking feeds…")
+    try:
+        summary = await run_poll(context.bot, services, trigger="manual")
+        await progress.edit_text(summary.render())
+    except Exception:  # noqa: BLE001
+        logger.exception("Manual poll failed")
+        await progress.edit_text("❌ The poll failed unexpectedly; see the logs.")
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Unhandled exception while processing an update", exc_info=context.error)
+
+
+# --------------------------------------------------------------------------- lifecycle
+
+
+async def post_init(application: Application) -> None:
+    services: Services = application.bot_data[SERVICES_KEY]
+    try:
+        await application.bot.set_my_commands(
+            [
+                BotCommand("start", "Show help"),
+                BotCommand("help", "Show help"),
+                BotCommand("status", "Poll interval, feeds, tracked posts"),
+                BotCommand("latest", "Most recent tracked posts"),
+                BotCommand("check", "Poll the feeds now"),
+            ]
+        )
+    except TelegramError as exc:
+        logger.warning("Could not register the command menu: %s", exc)
+
+    try:
+        chat = await application.bot.get_chat(services.config.chat_id)
+        logger.info("Alerts will be delivered to chat %s", chat.id)
+    except TelegramError as exc:
+        logger.warning(
+            "Cannot access TELEGRAM_CHAT_ID (%s). Make sure the bot was started by the user, "
+            "or added to the group / made admin of the channel.",
+            exc,
+        )
+
+
+async def post_shutdown(application: Application) -> None:
+    application.bot_data[SERVICES_KEY].storage.close()
+    logger.info("Shut down cleanly")
+
+
+class _RedactFilter(logging.Filter):
+    """Defence in depth: never let secrets reach the logs."""
+
+    def __init__(self, secrets: list[str]) -> None:
+        super().__init__()
+        self._secrets = [s for s in secrets if s]
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return True
+        if any(secret in message for secret in self._secrets):
+            for secret in self._secrets:
+                message = message.replace(secret, "***")
+            record.msg, record.args = message, ()
+        return True
+
+
+def setup_logging(config: Config) -> None:
+    level = getattr(logging, config.log_level, logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        stream=sys.stdout,
     )
-    failed = len(settings.feed_urls) - feeds_ok
-    text = (
-        "✅ Manual check done.\n"
-        f"• Feeds OK: {feeds_ok}"
-        + (f" (failed: {failed})" if failed else "")
-        + f"\n• New posts tracked: {new_posts}\n• Alerts sent: {alerts_sent}"
+    redactor = _RedactFilter([config.bot_token, config.facebook_access_token or ""])
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(redactor)
+    # httpx logs full request URLs at INFO, which would include the bot token.
+    for noisy in ("httpx", "httpcore", "apscheduler"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def main() -> int:
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    setup_logging(config)
+
+    sources = build_sources(config.feed_urls, graph_token=config.facebook_access_token)
+    if not sources:
+        logger.error("No usable feed sources configured; check FEED_URLS.")
+        return 2
+
+    try:
+        storage = Storage(config.db_path)
+    except (sqlite3.Error, OSError):
+        logger.exception("Could not open the database at %s", config.db_path)
+        return 2
+
+    services = Services(
+        config=config,
+        storage=storage,
+        sources=sources,
+        keywords=prepare_keywords(config.keywords),
     )
-    await update.message.reply_text(text)
 
-
-# --------------------------------------------------------------------------
-# Entry point
-# --------------------------------------------------------------------------
-
-async def on_startup(app: Application) -> None:
-    """Launch the background polling task after PTB has connected."""
-    settings: Settings = app.bot_data["settings"]
-    storage: Storage = app.bot_data["storage"]
-    logger.info(
-        "Starting polling loop (every %ss).", settings.poll_interval_seconds
-    )
-    app.create_task(polling_loop(settings, storage, app))
-
-
-def main() -> None:
-    settings = load_settings()
-    storage = Storage("bot_state.db")
-
-    app = (
+    application = (
         Application.builder()
-        .token(settings.telegram_bot_token)
-        .post_init(on_startup)
+        .token(config.bot_token)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
-    app.bot_data["settings"] = settings
-    app.bot_data["storage"] = storage
+    application.bot_data[SERVICES_KEY] = services
 
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("latest", cmd_latest))
-    app.add_handler(CommandHandler("check", cmd_check))
+    for name in ("start", "help"):
+        application.add_handler(CommandHandler(name, cmd_help))
+    application.add_handler(CommandHandler("status", cmd_status))
+    application.add_handler(CommandHandler("latest", cmd_latest))
+    application.add_handler(CommandHandler("check", cmd_check))
+    application.add_error_handler(on_error)
 
-    logger.info("Bot starting; %d feed(s) configured.", len(settings.feed_urls))
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    if application.job_queue is None:
+        logger.error('JobQueue unavailable. Install with: pip install "python-telegram-bot[job-queue]"')
+        storage.close()
+        return 2
+    application.job_queue.run_repeating(
+        poll_job,
+        interval=config.poll_interval,
+        first=5,
+        name=POLL_JOB_NAME,
+    )
+
+    logger.info(
+        "Starting: %d feed(s), %d keyword(s), polling every %d s",
+        len(sources),
+        len(config.keywords),
+        config.poll_interval,
+    )
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
