@@ -16,26 +16,42 @@ PENDING = "pending"  # matched the filters, waiting to be delivered to Telegram
 SENT = "sent"  # delivered
 SKIPPED = "skipped"  # stored for deduplication only (keyword mismatch or first-run baseline)
 
-SCHEMA = """
+TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS posts (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     post_uid      TEXT    NOT NULL UNIQUE,
-    feed          TEXT    NOT NULL,
-    title         TEXT    NOT NULL,
-    link          TEXT    NOT NULL,
+    feed          TEXT    NOT NULL DEFAULT '',
+    title         TEXT    NOT NULL DEFAULT '',
+    link          TEXT    NOT NULL DEFAULT '',
     excerpt       TEXT    NOT NULL DEFAULT '',
     published_at  TEXT,
-    first_seen_at TEXT    NOT NULL,
+    first_seen_at TEXT    NOT NULL DEFAULT '',
     keyword_match INTEGER NOT NULL DEFAULT 1,
     status        TEXT    NOT NULL DEFAULT 'pending'
 );
-CREATE INDEX IF NOT EXISTS idx_posts_feed   ON posts(feed);
-CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 """
+
+# Created only after migration, because they reference columns an old database may lack.
+INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_posts_feed   ON posts(feed);
+CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
+"""
+
+# Columns added to older databases that lack them: name -> column definition.
+_MIGRATION_COLUMNS: dict[str, str] = {
+    "feed": "TEXT NOT NULL DEFAULT ''",
+    "title": "TEXT NOT NULL DEFAULT ''",
+    "link": "TEXT NOT NULL DEFAULT ''",
+    "excerpt": "TEXT NOT NULL DEFAULT ''",
+    "published_at": "TEXT",
+    "first_seen_at": "TEXT NOT NULL DEFAULT ''",
+    "keyword_match": "INTEGER NOT NULL DEFAULT 1",
+    "status": "TEXT NOT NULL DEFAULT 'sent'",  # rows from an old schema were already handled
+}
 
 _SORT_KEY = "COALESCE(published_at, first_seen_at)"
 
@@ -75,9 +91,48 @@ class Storage:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.executescript(SCHEMA)
+            self._migrate()
+            self._conn.executescript(TABLES_SQL)
+            self._upgrade_columns()
+            self._conn.executescript(INDEXES_SQL)
             self._conn.commit()
         logger.info("Database ready at %s", path)
+
+    # ------------------------------------------------------------------ schema upgrades
+
+    def _columns(self, table: str) -> set[str]:
+        return {str(row["name"]) for row in self._conn.execute(f"PRAGMA table_info({table})")}
+
+    def _migrate(self) -> None:
+        """Handle a ``posts`` table created by an older version of the bot.
+
+        If it has no ``post_uid`` column, its rows cannot be mapped to the current identity
+        scheme, so it is kept under a ``posts_legacy_<timestamp>`` name (nothing is deleted)
+        and a fresh table is created. Existing feeds then start with a silent baseline, so no
+        old announcement is re-sent.
+        """
+        columns = self._columns("posts")
+        if columns and "post_uid" not in columns:
+            legacy = f"posts_legacy_{datetime.now(timezone.utc):%Y%m%d%H%M%S}"
+            logger.warning(
+                "Old database schema detected (columns: %s). Renaming table 'posts' to '%s' "
+                "and starting a fresh one.",
+                ", ".join(sorted(columns)),
+                legacy,
+            )
+            self._conn.execute(f"ALTER TABLE posts RENAME TO {legacy}")
+            # Indexes follow a renamed table under their old names and would block new ones.
+            self._conn.execute("DROP INDEX IF EXISTS idx_posts_feed")
+            self._conn.execute("DROP INDEX IF EXISTS idx_posts_status")
+            self._conn.commit()
+
+    def _upgrade_columns(self) -> None:
+        """Add any column missing from an older but compatible ``posts`` table."""
+        existing = self._columns("posts")
+        for name, definition in _MIGRATION_COLUMNS.items():
+            if name not in existing:
+                logger.info("Migrating database: adding column posts.%s", name)
+                self._conn.execute(f"ALTER TABLE posts ADD COLUMN {name} {definition}")
 
     def close(self) -> None:
         with self._lock:
