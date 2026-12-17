@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 EXCERPT_MAX_CHARS = 500
 TITLE_FROM_BODY_CHARS = 80
-GRAPH_API_VERSION = "v21.0"
+GRAPH_API_VERSION = "v25.0"
 GRAPH_POST_LIMIT = 20
 USER_AGENT = "UniAnnouncementsBot/1.0"
 _BLOCK_TAGS = {"p", "br", "div", "li", "tr", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6"}
